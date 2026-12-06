@@ -62,38 +62,67 @@ String? _extensionFromUrl(String url) {
   return known.contains(ext) ? ext : null;
 }
 
+/// The partial file a transfer writes until it completes.
+String partPathFor(String savePath) => '$savePath.part';
+
 /// Streams [url] into the file at [savePath], reporting progress.
 ///
-/// [onProgress] receives bytes-received and the total content length (null when
-/// the server doesn't send Content-Length). Streaming chunk-by-chunk keeps even
-/// a large video off the heap. Throws on a non-2xx response or I/O error.
+/// Bytes go to `<savePath>.part`, renamed to [savePath] only once complete, so
+/// an interrupted transfer never leaves a truncated file under the real name.
+/// With [resume] (the default) an existing `.part` is continued with an HTTP
+/// `Range` request; a server that ignores the range (200) restarts from zero.
+///
+/// [onProgress] receives bytes-received (including resumed bytes) and the total
+/// size (null when the server doesn't say). Streaming chunk-by-chunk keeps even
+/// a large video off the heap. [headers] are added to the request (Referer).
+/// Throws on a non-2xx response or I/O error — closing [client] aborts.
 Future<void> downloadToFile(
   String url,
   String savePath, {
   void Function(int received, int? total)? onProgress,
   http.Client? client,
+  bool resume = true,
+  Map<String, String>? headers,
 }) async {
   final ownClient = client == null;
   final c = client ?? http.Client();
+  final part = File(partPathFor(savePath));
   IOSink? sink;
   try {
+    final have = resume && await part.exists() ? await part.length() : 0;
     final req = http.Request('GET', Uri.parse(url));
     req.headers['User-Agent'] =
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
         '(KHTML, like Gecko) Chrome/124.0 Safari/537.36';
+    if (headers != null) req.headers.addAll(headers);
+    if (have > 0) req.headers['Range'] = 'bytes=$have-';
     final resp = await c.send(req);
+    if (resp.statusCode == 416 && have > 0) {
+      // Range starts at/after the end: the .part already holds everything.
+      await resp.stream.drain<void>();
+      await part.rename(savePath);
+      onProgress?.call(have, have);
+      return;
+    }
     if (resp.statusCode != 200 && resp.statusCode != 206) {
       throw HttpException('Download failed (HTTP ${resp.statusCode})');
     }
-    final total = resp.contentLength;
-    var received = 0;
-    sink = File(savePath).openWrite();
+    final appending = have > 0 && resp.statusCode == 206;
+    var received = appending ? have : 0;
+    final length = resp.contentLength;
+    final total = length == null ? null : length + received;
+    sink = part.openWrite(mode: appending ? FileMode.append : FileMode.write);
     await for (final chunk in resp.stream) {
       sink.add(chunk);
       received += chunk.length;
       onProgress?.call(received, total);
     }
     await sink.flush();
+    await sink.close();
+    sink = null;
+    final dest = File(savePath);
+    if (await dest.exists()) await dest.delete();
+    await part.rename(savePath);
   } finally {
     await sink?.close();
     if (ownClient) c.close();

@@ -6,9 +6,25 @@
 
 ---
 
-## 진행 현황 (2026-07-19)
+## 진행 현황 (2026-12-06)
 
-> `병렬로 진행` 지시에 따라 Phase 0 + Deno 는 메인 트리에서 직접 구현, 신규 요구 F1/F2·F3 는 격리 worktree 백그라운드 에이전트 2건으로 병렬 구현. **확정 결정: D1=Deno self-heal · D2=클립보드 감시 · D3=drift 전환 · D4=계획대로.**
+### ✅ 2026-12-06 완료
+- **F1·F2·F3 통합** — worktree 결과를 메인에 반영, `main.dart` 배선(툴바 "브라우저에서 가져오기", 공유/트레이/클립보드/Ctrl+Alt+V → `_addFromUrl`), Windows 실행 확인(Ctrl+Alt+V 로 추가·재생). Windows 빌드에 `nuget.exe` 필요(README).
+- **P1-CACHE** — `lib/services/extraction_cache.dart`(URL 자체 만료 시각/기본 20분 TTL), `board_controller` 403/410 자동 재추출 + 같은 위치 재개(2분 내 재실패만 오류). libmpv 가 "Failed to open" 만 주므로 `streamRefused()` 로 재요청해 판별. 캐시분이 403 이면 위장 프록시로 오인하지 않고 먼저 재추출. 로컬 서버로 실기 검증.
+- **P2-DRM** — `lib/services/drm_detector.dart`, 재생·다운로드 전 차단(일반 AES-128 통과). 실기 검증.
+- **P2-HDR** — `Media(httpHeaders: {Referer})`, `MediaItem.referer`(인앱 브라우저 가져오기분). 실기 검증.
+- **P2-DB** — drift(`lib/services/db/app_database.dart`, LibraryEntries/DownloadRecords), `LinkStore` DB 전환 + links.json 1회 이전(.bak), `url_normalizer.dart`(추적 파라미터·youtu.be/shorts), 썸네일 로컬 캐시(app-support/thumbs). ExtractionCache 는 수명이 짧아 메모리 유지(DB 테이블 생략).
+- **P1-DL** — `lib/services/download_manager.dart`(동시 2, 일시정지/이어받기/취소, 재시작 시 중단분 paused + 이어받기 스낵바), 진행형 `.part`+Range, HLS/DASH 세그먼트 체크포인트, yt-dlp `--continue`. `lib/widgets/downloads_page.dart`, 기존 모달 → 큐.
+
+### ⏳ 남은 작업
+- **P1-STORE** Android 저장 2모드(앱 내 보관 vs MediaStore) — 실기기 필요
+- **P2-FFMPEG** ffmpeg self-heal · **P2-DEP** media_kit_video 2.x 상향(현재 1.3.1) · **P3-UPD** yt-dlp 주기 업데이트 · (선택) P3-ANDROID-YTDLP
+- webview_flutter 기반 `webview_player_page.dart` → 인앱 브라우저 이관
+- 실기기: Android 공유 받기, 인앱 브라우저 롱프레스 가져오기
+
+---
+
+## 진행 현황 (2026-07-19)
 
 ### ✅ 완료 — 메인 트리 (`dart analyze` 신규 이슈 0)
 

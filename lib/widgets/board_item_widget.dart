@@ -3,16 +3,15 @@ import 'dart:math' as math;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:media_kit_video/media_kit_video.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../models/media_item.dart';
 import '../services/board_controller.dart';
 import '../services/download/download.dart';
-import '../services/ytdlp.dart';
 import '../services/drm_detector.dart';
 import '../theme.dart';
+import 'downloads_page.dart';
 
 /// One placeable item on the board. Renders the media, lets the user drag it
 /// around, pinch to scale (two fingers) or resize it from the corner, and (for
@@ -156,7 +155,7 @@ class _BoardItemWidgetState extends State<BoardItemWidget> {
       widget.item.isVideo && widget.item.sourceKind == SourceKind.network;
 
   /// Long-press handler: resolve the item to a direct stream, let the user pick
-  /// a destination, and download it with a live, cancellable progress dialog.
+  /// a quality and destination, and queue the download.
   Future<void> _downloadVideo() async {
     final item = widget.item;
     final controller = widget.controller;
@@ -247,94 +246,15 @@ class _BoardItemWidgetState extends State<BoardItemWidget> {
     if (!savePath.contains('.')) savePath = '$savePath.mp4';
     if (!mounted) return;
 
-    // 3) Download with a cancellable progress dialog. Closing [client] aborts
-    //    the in-flight stream so "취소" really stops the transfer.
-    final progress = ValueNotifier<double>(0);
-    final client = http.Client();
-    Process? ytProc; // set when the chosen option downloads via yt-dlp
-    var cancelled = false;
-    var dialogOpen = true;
-
-    void closeDialog() {
-      if (dialogOpen && mounted) {
-        dialogOpen = false;
-        Navigator.of(context, rootNavigator: true).pop();
-      }
-    }
-
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: const Text('동영상 다운로드 중…'),
-        content: ValueListenableBuilder<double>(
-          valueListenable: progress,
-          builder: (_, v, __) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              LinearProgressIndicator(value: v > 0 ? v : null),
-              const SizedBox(height: 10),
-              Text(v > 0 ? '${(v * 100).toStringAsFixed(0)}%' : '시작하는 중…'),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              cancelled = true;
-              dialogOpen = false;
-              client.close(); // aborts an http stream
-              ytProc?.kill(); // aborts a yt-dlp download
-              Navigator.of(ctx).pop();
-            },
-            child: const Text('취소'),
-          ),
-        ],
-      ),
+    // 4) Hand it to the download queue (runs in the background; progress,
+    //    pause/resume and cancel live on the 다운로드 screen).
+    await enqueueDownload(
+      context,
+      sourceUrl: item.source,
+      title: item.title,
+      option: option.withReferer(item.referer),
+      savePath: savePath,
     );
-
-    final saveTo = savePath;
-    var writtenPath = saveTo;
-    try {
-      if (option.isYtDlp) {
-        // A yt-dlp-supported site (X/TikTok/…): yt-dlp fetches the file itself.
-        writtenPath = await ytDlpDownload(
-          option.ytdlpUrl!,
-          saveTo,
-          format: option.ytdlpFormat,
-          impersonate: option.impersonate,
-          referer: option.referer,
-          onStart: (proc) => ytProc = proc,
-          onProgress: (fraction) {
-            if (fraction != null) progress.value = fraction;
-          },
-        );
-      } else {
-        // The facade routes progressive vs. adaptive (HLS/DASH), selects the
-        // chosen quality, and normalizes progress; adaptive streams may return
-        // a corrected .ts/.mp4 path.
-        writtenPath = await downloader.downloadOption(
-          option,
-          saveTo,
-          client: client,
-          onProgress: (fraction) {
-            if (fraction != null) progress.value = fraction;
-          },
-        );
-      }
-      closeDialog();
-      toast('저장 완료: $writtenPath');
-    } catch (e) {
-      closeDialog();
-      if (!cancelled) toast('다운로드 실패: $e');
-      // Best-effort cleanup of a partial file on cancel/failure.
-      try {
-        await File(writtenPath).delete();
-      } catch (_) {}
-    } finally {
-      client.close();
-      progress.dispose();
-    }
   }
 
   /// Shows a quality picker and returns the chosen option (or null if dismissed).

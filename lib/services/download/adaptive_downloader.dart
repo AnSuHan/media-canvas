@@ -136,10 +136,18 @@ List<DownloadOption> parseDashQualities(String mpdXml, Uri base, String mpdUrl) 
 /// Downloads the adaptive stream at [url] into [savePath], returning the path
 /// actually written (its extension is corrected to `.ts`/`.mp4` to match the
 /// segment container). [onProgress] reports completed vs. total segment count.
+///
+/// Segments are appended to `<path>.part`, renamed once complete. To resume an
+/// interrupted transfer pass the last checkpoint ([resumeSegments] units
+/// written, [resumeBytes] bytes long) reported through [onCheckpoint]: the
+/// `.part` is cut back to that boundary and the remaining units are fetched.
 Future<String> downloadAdaptiveStream(
   String url,
   String savePath, {
   void Function(int done, int total)? onProgress,
+  void Function(int segmentsDone, int bytes)? onCheckpoint,
+  int resumeSegments = 0,
+  int resumeBytes = 0,
   http.Client? client,
   bool stripAds = true,
   int? dashBandwidth,
@@ -147,20 +155,71 @@ Future<String> downloadAdaptiveStream(
   final ownClient = client == null;
   final c = client ?? http.Client();
   try {
-    if (url.toLowerCase().contains('.mpd')) {
-      return await _downloadDash(url, savePath, c, onProgress, dashBandwidth);
-    }
-    return await _downloadHls(url, savePath, c, onProgress, stripAds);
+    final (outPath, units) = url.toLowerCase().contains('.mpd')
+        ? await _planDash(url, savePath, c, dashBandwidth)
+        : await _planHls(url, savePath, c, stripAds);
+    await _writeUnits(units, outPath,
+        onProgress: onProgress,
+        onCheckpoint: onCheckpoint,
+        resumeSegments: resumeSegments,
+        resumeBytes: resumeBytes);
+    return outPath;
   } finally {
     if (ownClient) c.close();
   }
 }
 
-Future<String> _downloadHls(
+/// One piece of the output file (init section or media segment), fetched (and
+/// decrypted) on demand.
+typedef _Unit = Future<Uint8List> Function();
+
+Future<void> _writeUnits(
+  List<_Unit> units,
+  String outPath, {
+  void Function(int, int)? onProgress,
+  void Function(int, int)? onCheckpoint,
+  int resumeSegments = 0,
+  int resumeBytes = 0,
+}) async {
+  final part = File('$outPath.part');
+  var done = 0;
+  var bytes = 0;
+  if (resumeSegments > 0 &&
+      resumeSegments <= units.length &&
+      await part.exists() &&
+      await part.length() >= resumeBytes) {
+    // Drop anything written after the last completed unit.
+    final raf = await part.open(mode: FileMode.append);
+    await raf.truncate(resumeBytes);
+    await raf.close();
+    done = resumeSegments;
+    bytes = resumeBytes;
+  }
+  final sink =
+      part.openWrite(mode: done > 0 ? FileMode.append : FileMode.write);
+  try {
+    if (done > 0) onProgress?.call(done, units.length);
+    for (var i = done; i < units.length; i++) {
+      final data = await units[i]();
+      sink.add(data);
+      await sink.flush();
+      bytes += data.length;
+      done = i + 1;
+      onProgress?.call(done, units.length);
+      onCheckpoint?.call(done, bytes);
+    }
+  } finally {
+    await sink.close();
+  }
+  final dest = File(outPath);
+  if (await dest.exists()) await dest.delete();
+  await part.rename(outPath);
+}
+
+Future<(String, List<_Unit>)> _planHls(
   String url,
   String savePath,
   http.Client c,
-  void Function(int, int)? onProgress,
   bool stripAds,
 ) async {
   var mediaUrl = url;
@@ -184,40 +243,29 @@ Future<String> _downloadHls(
   if (plan.segments.isEmpty) throw const HttpException('No HLS segments found');
 
   final outPath = _withExtension(savePath, plan.isFmp4 ? 'mp4' : 'ts');
-  final sink = File(outPath).openWrite();
-  final total = plan.segments.length + (plan.initUri != null ? 1 : 0);
-  var done = 0;
   final keyCache = <String, Uint8List>{};
-
-  try {
-    if (plan.initUri != null) {
-      sink.add(await _fetchBytes(c, plan.initUri.toString()));
-      onProgress?.call(++done, total);
-    }
-    for (final seg in plan.segments) {
-      var bytes = await _fetchBytes(c, seg.uri.toString());
-      final key = seg.key;
-      if (key != null && key.method == 'AES-128' && key.uri != null) {
-        final keyBytes = keyCache[key.uri.toString()] ??=
-            await _fetchBytes(c, key.uri.toString());
-        final iv = key.iv ?? ivFromSequence(seg.seq);
-        bytes = aes128CbcDecrypt(bytes, keyBytes, iv);
-      }
-      sink.add(bytes);
-      onProgress?.call(++done, total);
-    }
-    await sink.flush();
-  } finally {
-    await sink.close();
-  }
-  return outPath;
+  final units = <_Unit>[
+    if (plan.initUri != null) () => _fetchBytes(c, plan.initUri.toString()),
+    for (final seg in plan.segments)
+      () async {
+        var bytes = await _fetchBytes(c, seg.uri.toString());
+        final key = seg.key;
+        if (key != null && key.method == 'AES-128' && key.uri != null) {
+          final keyBytes = keyCache[key.uri.toString()] ??=
+              await _fetchBytes(c, key.uri.toString());
+          final iv = key.iv ?? ivFromSequence(seg.seq);
+          bytes = aes128CbcDecrypt(bytes, keyBytes, iv);
+        }
+        return bytes;
+      },
+  ];
+  return (outPath, units);
 }
 
-Future<String> _downloadDash(
+Future<(String, List<_Unit>)> _planDash(
   String url,
   String savePath,
   http.Client c,
-  void Function(int, int)? onProgress,
   int? preferBandwidth,
 ) async {
   final text = await _fetchText(c, url);
@@ -226,23 +274,11 @@ Future<String> _downloadDash(
   if (plan.segments.isEmpty) throw const HttpException('No DASH segments found');
 
   final outPath = _withExtension(savePath, 'mp4');
-  final sink = File(outPath).openWrite();
-  final total = plan.segments.length + (plan.initUri != null ? 1 : 0);
-  var done = 0;
-  try {
-    if (plan.initUri != null) {
-      sink.add(await _fetchBytes(c, plan.initUri.toString()));
-      onProgress?.call(++done, total);
-    }
-    for (final seg in plan.segments) {
-      sink.add(await _fetchBytes(c, seg.toString()));
-      onProgress?.call(++done, total);
-    }
-    await sink.flush();
-  } finally {
-    await sink.close();
-  }
-  return outPath;
+  final units = <_Unit>[
+    if (plan.initUri != null) () => _fetchBytes(c, plan.initUri.toString()),
+    for (final seg in plan.segments) () => _fetchBytes(c, seg.toString()),
+  ];
+  return (outPath, units);
 }
 
 // ---------------------------------------------------------------------------

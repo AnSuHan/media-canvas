@@ -471,7 +471,9 @@ Future<String> ytDlpDownload(
     // client; impersonate a browser so the segments download.
     if (impersonate) ..._impersonateArgs(referer: referer),
     '--newline',
-    '--no-part',
+    // Keep the partial file (<name>.part) so a paused/interrupted download
+    // resumes where it stopped (download queue, P1-DL).
+    '--continue',
     '-f', fmt,
     '-o', savePath,
     url,

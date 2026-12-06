@@ -3,7 +3,6 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
-import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../models/media_item.dart';
@@ -12,11 +11,11 @@ import '../services/board_controller.dart';
 import '../services/download/download.dart';
 import '../services/link_store.dart';
 import '../services/page_video_resolver.dart';
-import '../services/ytdlp.dart';
 import '../services/drm_detector.dart';
 import '../theme.dart';
 import 'log_page.dart';
 import 'webview_player_page.dart';
+import 'downloads_page.dart';
 
 /// The "동영상 가져오기" screen: paste a site link (e.g. a VOD page reached over a
 /// VPN), and the app pulls the underlying stream out of the page so it can be
@@ -219,88 +218,14 @@ class _SourcePageState extends State<SourcePage> {
     if (!savePath.contains('.')) savePath = '$savePath.mp4';
     if (!mounted) return;
 
-    // 3) Download with progress + cancel.
-    final progress = ValueNotifier<double>(0);
-    final client = http.Client();
-    Process? ytProc;
-    var cancelled = false;
-    var dialogOpen = true;
-
-    void closeDialog() {
-      if (dialogOpen && mounted) {
-        dialogOpen = false;
-        Navigator.of(context, rootNavigator: true).pop();
-      }
-    }
-
-    showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (ctx) => AlertDialog(
-        title: const Text('동영상 다운로드 중…'),
-        content: ValueListenableBuilder<double>(
-          valueListenable: progress,
-          builder: (_, v, __) => Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              LinearProgressIndicator(value: v > 0 ? v : null),
-              const SizedBox(height: 10),
-              Text(v > 0 ? '${(v * 100).toStringAsFixed(0)}%' : '시작하는 중…'),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () {
-              cancelled = true;
-              dialogOpen = false;
-              client.close();
-              ytProc?.kill();
-              Navigator.of(ctx).pop();
-            },
-            child: const Text('취소'),
-          ),
-        ],
-      ),
+    // 3) Hand it to the download queue (background; see the 다운로드 screen).
+    await enqueueDownload(
+      context,
+      sourceUrl: src.pageUrl,
+      title: src.title,
+      option: option.withReferer(src.referer ?? src.pageUrl),
+      savePath: savePath,
     );
-
-    final saveTo = savePath;
-    var writtenPath = saveTo;
-    try {
-      if (option.isYtDlp) {
-        writtenPath = await ytDlpDownload(
-          option.ytdlpUrl!,
-          saveTo,
-          format: option.ytdlpFormat,
-          impersonate: option.impersonate,
-          referer: option.referer,
-          onStart: (proc) => ytProc = proc,
-          onProgress: (f) {
-            if (f != null) progress.value = f;
-          },
-        );
-      } else {
-        writtenPath = await downloader.downloadOption(
-          option,
-          saveTo,
-          client: client,
-          onProgress: (f) {
-            if (f != null) progress.value = f;
-          },
-        );
-      }
-      closeDialog();
-      _toast('저장 완료: $writtenPath');
-    } catch (e) {
-      closeDialog();
-      if (!cancelled) _toast('다운로드 실패: $e');
-      try {
-        await File(writtenPath).delete();
-      } catch (_) {}
-    } finally {
-      client.close();
-      progress.dispose();
-    }
   }
 
   void _showBlockingLoader(String label) {
@@ -538,7 +463,19 @@ class _SourcePageState extends State<SourcePage> {
         border: Border.all(color: AppColors.line),
       ),
       child: ListTile(
-        leading: link.thumbnail != null
+        leading: link.thumbPath != null && File(link.thumbPath!).existsSync()
+            ? ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: Image.file(
+                  File(link.thumbPath!),
+                  width: 56,
+                  height: 40,
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) =>
+                      const Icon(Icons.movie_outlined, color: AppColors.brass),
+                ),
+              )
+            : link.thumbnail != null
             ? ClipRRect(
                 borderRadius: BorderRadius.circular(4),
                 child: Image.network(

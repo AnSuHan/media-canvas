@@ -11,6 +11,7 @@ import 'models/media_item.dart';
 import 'services/board_controller.dart';
 import 'services/board_exporter.dart';
 import 'services/desktop/tray_service.dart';
+import 'services/download_manager.dart';
 import 'services/grab/video_grabber.dart';
 import 'services/instagram_resolver.dart';
 import 'services/layout_store.dart';
@@ -19,6 +20,7 @@ import 'services/share/incoming_share.dart';
 import 'theme.dart';
 import 'services/link_store.dart';
 import 'widgets/board_item_widget.dart';
+import 'widgets/downloads_page.dart';
 import 'widgets/in_app_browser_page.dart';
 import 'widgets/settings_page.dart';
 import 'widgets/source_page.dart';
@@ -80,7 +82,26 @@ class _BoardPageState extends State<BoardPage> {
     controller.addListener(_rebuild);
     _loadSettings();
     _initExternalInputs();
+    _initDownloads();
   }
+
+  /// Loads the download queue; downloads cut off by the app closing come back
+  /// paused, and the user is offered to resume them (P1-DL).
+  Future<void> _initDownloads() async {
+    final interrupted = await DownloadManager.instance.init();
+    if (interrupted == 0 || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text('중단된 다운로드 $interrupted건이 있어요.'),
+      duration: const Duration(seconds: 10),
+      action: SnackBarAction(
+        label: '이어받기',
+        onPressed: DownloadManager.instance.resumeAll,
+      ),
+    ));
+  }
+
+  Future<void> _openDownloads() => Navigator.push<void>(
+      context, MaterialPageRoute(builder: (_) => const DownloadsPage()));
 
   /// Wires the outside-the-app entry points into the same add-a-link flow as
   /// "Add URL": Android share/VIEW intents (F2) and the Windows tray, clipboard
@@ -546,6 +567,7 @@ class _BoardPageState extends State<BoardPage> {
                           onAddUrl: () => _addUrl(true),
                           onFetch: _openSourcePage,
                           onBrowse: _openBrowser,
+                          onDownloads: _openDownloads,
                           onPlayAll: controller.playAll,
                           onPauseAll: controller.pauseAll,
                           onMuteAll: controller.muteAll,
@@ -564,6 +586,7 @@ class _BoardPageState extends State<BoardPage> {
                           onAddUrl: () => _addUrl(false),
                           onFetch: _openSourcePage,
                           onBrowse: _openBrowser,
+                          onDownloads: _openDownloads,
                           onPlayAll: controller.playAll,
                           onPauseAll: controller.pauseAll,
                           onMuteAll: controller.muteAll,
@@ -705,6 +728,7 @@ class _WideBar extends StatelessWidget {
     required this.onAddUrl,
     required this.onFetch,
     required this.onBrowse,
+    required this.onDownloads,
     required this.onPlayAll,
     required this.onPauseAll,
     required this.onMuteAll,
@@ -726,6 +750,7 @@ class _WideBar extends StatelessWidget {
       onPauseAll;
   final VoidCallback onMuteAll, onUnmuteAll, onSave, onLoad;
   final VoidCallback onExportFile, onImportFile, onExportImage, onSettings;
+  final VoidCallback onDownloads;
 
   @override
   Widget build(BuildContext context) {
@@ -776,6 +801,7 @@ class _WideBar extends StatelessWidget {
               ]),
               const SizedBox(width: 8),
               _SegGroup(children: [
+                _TBtn(Icons.download_rounded, '다운로드', onDownloads),
                 _TBtn(Icons.settings_outlined, 'Settings', onSettings),
               ]),
             ]),
@@ -836,6 +862,7 @@ class _CompactBar extends StatelessWidget {
     required this.onAddUrl,
     required this.onFetch,
     required this.onBrowse,
+    required this.onDownloads,
     required this.onPlayAll,
     required this.onPauseAll,
     required this.onMuteAll,
@@ -857,6 +884,7 @@ class _CompactBar extends StatelessWidget {
       onPauseAll;
   final VoidCallback onMuteAll, onUnmuteAll, onSave, onLoad;
   final VoidCallback onExportFile, onImportFile, onExportImage, onSettings;
+  final VoidCallback onDownloads;
 
   @override
   Widget build(BuildContext context) {
@@ -928,6 +956,8 @@ class _CompactBar extends StatelessWidget {
                 onExportImage();
               case 'import':
                 onImportFile();
+              case 'downloads':
+                onDownloads();
               case 'settings':
                 onSettings();
             }
@@ -957,6 +987,9 @@ class _CompactBar extends StatelessWidget {
                 child: _MenuRow(
                     Icons.file_download_outlined, 'Import board file')),
             PopupMenuDivider(),
+            PopupMenuItem(
+                value: 'downloads',
+                child: _MenuRow(Icons.download_rounded, '다운로드')),
             PopupMenuItem(
                 value: 'settings',
                 child: _MenuRow(Icons.settings_outlined, 'Settings')),

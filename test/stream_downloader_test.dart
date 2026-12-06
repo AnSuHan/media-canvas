@@ -252,6 +252,53 @@ high.m3u8''';
   });
 
   group('downloadAdaptiveStream (HLS end-to-end)', () {
+    test('resumes from the last completed segment', () async {
+      const media = '''#EXTM3U
+#EXT-X-MEDIA-SEQUENCE:0
+#EXTINF:6.0,
+a.ts
+#EXTINF:6.0,
+b.ts
+#EXTINF:6.0,
+c.ts
+#EXT-X-ENDLIST''';
+      final fetched = <String>[];
+      var failC = true;
+      final client = MockClient((req) async {
+        final name = req.url.pathSegments.last;
+        fetched.add(name);
+        if (name == 'media.m3u8') return http.Response(media, 200);
+        if (name == 'a.ts') return http.Response.bytes([1, 2], 200);
+        if (name == 'b.ts') return http.Response.bytes([3, 4], 200);
+        if (name == 'c.ts') {
+          if (failC) throw const SocketException('dropped');
+          return http.Response.bytes([5, 6], 200);
+        }
+        return http.Response('nf', 404);
+      });
+      final tmp = Directory.systemTemp.createTempSync('mc_hls_resume');
+      final out = '${tmp.path}${Platform.pathSeparator}video.ts';
+      var checkpoint = (0, 0);
+      await expectLater(
+        downloadAdaptiveStream('https://cdn.x/media.m3u8', out,
+            client: client, onCheckpoint: (s, b) => checkpoint = (s, b)),
+        throwsA(isA<SocketException>()),
+      );
+      expect(checkpoint, (2, 4));
+      expect(File('$out.part').existsSync(), isTrue);
+
+      failC = false;
+      fetched.clear();
+      final written = await downloadAdaptiveStream('https://cdn.x/media.m3u8', out,
+          client: client,
+          resumeSegments: checkpoint.$1,
+          resumeBytes: checkpoint.$2);
+      expect(fetched, ['media.m3u8', 'c.ts']); // a/b not fetched again
+      expect(File(written).readAsBytesSync(), [1, 2, 3, 4, 5, 6]);
+      expect(File('$out.part').existsSync(), isFalse);
+      tmp.deleteSync(recursive: true);
+    });
+
     test('master → variant → concatenated TS file', () async {
       const master = '''#EXTM3U
 #EXT-X-STREAM-INF:BANDWIDTH=1000000

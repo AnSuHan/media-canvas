@@ -29,12 +29,14 @@ class VideoSource {
 }
 
 /// One entry in the in-app URL library — a link the user saved to replay or
-/// re-download later. Persisted by `LinkStore` as JSON.
+/// re-download later. Persisted by `LinkStore` (SQLite; the legacy
+/// `links.json` format below is still read once for migration).
 class SavedLink {
   SavedLink({
     required this.url,
     this.title = '',
     this.thumbnail,
+    this.thumbPath,
     DateTime? addedAt,
   }) : addedAt = addedAt ?? DateTime.now();
 
@@ -46,6 +48,9 @@ class SavedLink {
 
   /// Optional preview image URL for the list tile.
   final String? thumbnail;
+
+  /// Local copy of [thumbnail] (cached so the library shows it offline).
+  final String? thumbPath;
 
   /// When it was added — newest links sort to the top of the library.
   final DateTime addedAt;
