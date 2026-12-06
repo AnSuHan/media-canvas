@@ -11,6 +11,7 @@ import '../models/media_item.dart';
 import '../services/board_controller.dart';
 import '../services/download/download.dart';
 import '../services/ytdlp.dart';
+import '../services/drm_detector.dart';
 import '../theme.dart';
 
 /// One placeable item on the board. Renders the media, lets the user drag it
@@ -194,8 +195,12 @@ class _BoardItemWidgetState extends State<BoardItemWidget> {
         ),
       ),
     );
+    DrmProtectedException? drm;
     try {
       options = await controller.listDownloadOptions(item);
+    } on DrmProtectedException catch (e) {
+      drm = e;
+      options = const [];
     } catch (_) {
       options = const [];
     } finally {
@@ -203,6 +208,10 @@ class _BoardItemWidgetState extends State<BoardItemWidget> {
         listingOpen = false;
         Navigator.of(context, rootNavigator: true).pop();
       }
+    }
+    if (drm != null) {
+      toast(drm.toString());
+      return;
     }
     options =
         options.where((o) => o.isYtDlp || downloader.canDownload(o.url)).toList();

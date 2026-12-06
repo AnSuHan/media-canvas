@@ -482,6 +482,7 @@ class _BoardPageState extends State<BoardPage> {
       kind: MediaKind.video,
       sourceKind: SourceKind.network,
       source: s.url,
+      referer: s.url == result.pageUrl ? null : result.pageUrl,
       title: s.label ?? result.pageTitle ?? 'Video',
       width: w,
       height: w * 0.5625,

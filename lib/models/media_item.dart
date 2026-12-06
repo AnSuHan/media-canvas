@@ -17,6 +17,7 @@ class MediaItem {
     required this.kind,
     required this.sourceKind,
     required this.source,
+    this.referer,
     this.title = '',
     this.x = 40,
     this.y = 40,
@@ -37,6 +38,11 @@ class MediaItem {
 
   /// File path or URL.
   final String source;
+
+  /// The web page a network stream was taken from, sent as the HTTP Referer
+  /// when playing it (hotlink-protected CDNs refuse requests without it).
+  /// Null when [source] is itself the page or a plain link.
+  final String? referer;
 
   /// Friendly label shown in the item's title bar.
   String title;
@@ -85,6 +91,7 @@ class MediaItem {
       kind: kind,
       sourceKind: sourceKind,
       source: source,
+      referer: referer,
       title: title ?? this.title,
       x: x ?? this.x,
       y: y ?? this.y,
@@ -105,6 +112,7 @@ class MediaItem {
         'kind': kind.name,
         'sourceKind': sourceKind.name,
         'source': source,
+        if (referer != null) 'referer': referer,
         'title': title,
         'x': x,
         'y': y,
@@ -124,6 +132,7 @@ class MediaItem {
         kind: MediaKind.values.byName(j['kind'] as String),
         sourceKind: SourceKind.values.byName(j['sourceKind'] as String),
         source: j['source'] as String,
+        referer: j['referer'] as String?,
         title: (j['title'] as String?) ?? '',
         x: (j['x'] as num).toDouble(),
         y: (j['y'] as num).toDouble(),

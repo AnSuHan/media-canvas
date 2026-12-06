@@ -13,6 +13,7 @@ import '../services/download/download.dart';
 import '../services/link_store.dart';
 import '../services/page_video_resolver.dart';
 import '../services/ytdlp.dart';
+import '../services/drm_detector.dart';
 import '../theme.dart';
 import 'log_page.dart';
 import 'webview_player_page.dart';
@@ -180,6 +181,10 @@ class _SourcePageState extends State<SourcePage> {
     List<DownloadOption> options;
     try {
       options = await widget.controller.listDownloadOptions(probe);
+    } on DrmProtectedException catch (e) {
+      _dismissDialog();
+      _toast(e.toString());
+      return;
     } catch (_) {
       options = const [];
     }
