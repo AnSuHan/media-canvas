@@ -1,7 +1,10 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../models/app_settings.dart';
+import '../services/ytdlp.dart';
 import '../theme.dart';
 import 'log_page.dart';
 
@@ -22,10 +25,43 @@ class _SettingsPageState extends State<SettingsPage> {
   /// platform package info so it always matches the installed build.
   String _version = '…';
 
+  /// yt-dlp + JS-runtime readiness for the 동영상 엔진 section, loaded async.
+  YtDlpStatus? _yt;
+  bool _provisioning = false;
+  double? _provProgress;
+
   @override
   void initState() {
     super.initState();
     _loadVersion();
+    _loadEngine();
+  }
+
+  Future<void> _loadEngine() async {
+    final st = await ytDlpStatus();
+    if (mounted) setState(() => _yt = st);
+  }
+
+  /// Downloads the Deno JS runtime once so yt-dlp regains full YouTube support.
+  Future<void> _provisionRuntime() async {
+    setState(() {
+      _provisioning = true;
+      _provProgress = null;
+    });
+    final messenger = ScaffoldMessenger.of(context);
+    final path = await ensureJsRuntimeAvailable(
+      onProgress: (f) {
+        if (mounted) setState(() => _provProgress = f);
+      },
+    );
+    if (!mounted) return;
+    setState(() => _provisioning = false);
+    messenger.showSnackBar(SnackBar(
+      content: Text(path != null
+          ? 'JS 런타임 준비 완료 — YouTube 완전 지원이 켜졌어요.'
+          : 'JS 런타임 준비에 실패했어요. 네트워크나 백신을 확인해 주세요.'),
+    ));
+    await _loadEngine();
   }
 
   Future<void> _loadVersion() async {
@@ -119,8 +155,12 @@ class _SettingsPageState extends State<SettingsPage> {
           _switchTile('Keep screen awake', 'Prevent sleep while board is open',
               s.keepAwake, (v) => setState(() => s.keepAwake = v)),
 
+          _section('동영상 엔진'),
+          _engineTile(),
+
           _section('정보'),
           _infoTile('Media Canvas', '버전 $_version'),
+          if (s.consentAt != null) _infoTile('이용 동의', _fmtDate(s.consentAt!)),
           ListTile(
             leading: const Icon(Icons.bug_report_outlined, color: AppColors.brass),
             title: const Text('진단 로그 보기',
@@ -135,6 +175,68 @@ class _SettingsPageState extends State<SettingsPage> {
         ],
       ),
     );
+  }
+
+  /// yt-dlp + JS-runtime status, with a one-tap "download Deno" action on
+  /// Windows when the JS runtime (needed for full YouTube support) is missing.
+  Widget _engineTile() {
+    final yt = _yt;
+    if (yt == null) {
+      return const ListTile(
+        leading: Icon(Icons.hourglass_empty, color: AppColors.brass),
+        title: Text('동영상 엔진 확인 중…', style: TextStyle(color: AppColors.text)),
+      );
+    }
+    if (!yt.available) {
+      return const ListTile(
+        leading: Icon(Icons.extension_off_outlined, color: AppColors.textDim),
+        title: Text('yt-dlp 미탑재', style: TextStyle(color: AppColors.text)),
+        subtitle: Text(
+          'Android에서는 앱 내장 브라우저로 재생·가져오기를 사용하세요. (yt-dlp는 Windows 전용)',
+          style: TextStyle(color: AppColors.textDim, fontSize: 12),
+        ),
+      );
+    }
+    final hasJs = yt.jsRuntime != null;
+    return Column(children: [
+      ListTile(
+        leading: const Icon(Icons.smart_display_outlined, color: AppColors.brass),
+        title: Text('yt-dlp ${yt.version ?? ''}'.trim(),
+            style: const TextStyle(color: AppColors.text)),
+        subtitle: Text(
+          hasJs
+              ? 'JS 런타임: ${yt.jsRuntime} — YouTube 완전 지원'
+              : 'JS 런타임: 없음 — YouTube 화질·기능이 제한될 수 있어요',
+          style: TextStyle(
+              color: hasJs ? AppColors.textDim : AppColors.danger, fontSize: 12),
+        ),
+      ),
+      if (!hasJs && Platform.isWindows)
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: _provisioning
+              ? LinearProgressIndicator(
+                  value: _provProgress,
+                  backgroundColor: AppColors.panelHi,
+                  color: AppColors.brass,
+                )
+              : SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    onPressed: _provisionRuntime,
+                    icon: const Icon(Icons.download_outlined, size: 18),
+                    label: const Text('YouTube 완전 지원 준비 (JS 런타임 ~40MB)'),
+                  ),
+                ),
+        ),
+    ]);
+  }
+
+  /// Formats a local timestamp as `YYYY-MM-DD HH:MM` for the consent row.
+  String _fmtDate(DateTime d) {
+    final l = d.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${l.year}-${two(l.month)}-${two(l.day)} ${two(l.hour)}:${two(l.minute)}';
   }
 
   /// A read-only info row (e.g. the app version).

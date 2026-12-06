@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:archive/archive_io.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 
@@ -134,6 +135,176 @@ Future<String?> _provisionYtDlp(
   return null;
 }
 
+// ---- External JavaScript runtime (Deno) — full YouTube support -------------
+//
+// Since yt-dlp 2025.11.12, fully extracting YouTube (nsig / signature
+// challenges) needs an external JS runtime. The official yt-dlp.exe bundles the
+// EJS scripts but NOT Deno itself. yt-dlp finds Deno on PATH automatically; when
+// it isn't there we provision a private copy (self-heal, like yt-dlp above) and
+// point yt-dlp at it with `--js-runtimes deno:<path>`.
+// See docs/IMPLEMENTATION_PLAN.md (P0-3 diagnostics, P1a self-heal).
+
+/// Path of a Deno we downloaded into app-support, once provisioned.
+String? _denoPath;
+
+/// De-dupes concurrent Deno provisioning.
+Future<String?>? _ensureDenoInFlight;
+
+/// Args that point yt-dlp at our private Deno for full YouTube support. Empty
+/// when none was provisioned (a Deno already on PATH is found by yt-dlp itself).
+List<String> _jsRuntimeArgs() {
+  final deno = _denoPath;
+  if (deno != null && File(deno).existsSync()) {
+    return ['--js-runtimes', 'deno:$deno'];
+  }
+  return const [];
+}
+
+/// True if [exe] resolves on the system PATH.
+Future<bool> _onPath(String exe) async {
+  try {
+    final which = Platform.isWindows ? 'where' : 'which';
+    final res =
+        await Process.run(which, [exe]).timeout(const Duration(seconds: 5));
+    return res.exitCode == 0;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// The JS runtime yt-dlp can use, or null if none is reachable. Prefers the
+/// private Deno we provisioned, then any deno/node/quickjs on PATH.
+Future<String?> _detectJsRuntime() async {
+  final deno = _denoPath;
+  if (deno != null && File(deno).existsSync()) return 'deno';
+  for (final rt in const ['deno', 'node', 'quickjs']) {
+    if (await _onPath(rt)) return rt;
+  }
+  return null;
+}
+
+/// A snapshot of yt-dlp readiness for the diagnostics/settings UI: whether the
+/// binary is present, its version, and which JS runtime (if any) can back full
+/// YouTube extraction.
+class YtDlpStatus {
+  const YtDlpStatus({required this.available, this.version, this.jsRuntime});
+
+  /// yt-dlp binary present and runnable.
+  final bool available;
+
+  /// yt-dlp version string, e.g. `2026.06.09`, or null if it couldn't be read.
+  final String? version;
+
+  /// The reachable JS runtime name (`deno`/`node`/`quickjs`), or null — in which
+  /// case YouTube support is degraded (limited formats).
+  final String? jsRuntime;
+
+  /// Full YouTube support requires both yt-dlp and a JS runtime.
+  bool get youtubeFullySupported => available && jsRuntime != null;
+}
+
+/// Probes yt-dlp readiness for display in Settings / the diagnostic log.
+Future<YtDlpStatus> ytDlpStatus() async {
+  final exe = ytDlpExecutable();
+  if (exe == null) return const YtDlpStatus(available: false);
+  String? version;
+  try {
+    final res = await Process.run(exe, ['--version'])
+        .timeout(const Duration(seconds: 10));
+    if (res.exitCode == 0) version = (res.stdout as String).trim();
+  } catch (_) {
+    // Leave version null; availability is still true (the binary exists).
+  }
+  final js = await _detectJsRuntime();
+  return YtDlpStatus(available: true, version: version, jsRuntime: js);
+}
+
+/// The official Windows Deno build — a zip containing `deno.exe`.
+const _denoDownloadUrl =
+    'https://github.com/denoland/deno/releases/latest/download/deno-x86_64-pc-windows-msvc.zip';
+
+/// Ensures a JS runtime is available for full YouTube support, downloading a
+/// private Deno **once** if none is on PATH. Returns the runtime name (`deno`)
+/// or null on non-Windows / when the download fails (logged). Safe to call
+/// repeatedly — provisioning is de-duped and cached.
+Future<String?> ensureJsRuntimeAvailable({
+  http.Client? client,
+  void Function(double? fraction)? onProgress,
+}) async {
+  final existing = await _detectJsRuntime();
+  if (existing != null) return existing;
+  if (!Platform.isWindows) return null; // we only provision the Windows Deno
+  return _ensureDenoInFlight ??= _provisionDeno(client, onProgress)
+      .whenComplete(() => _ensureDenoInFlight = null);
+}
+
+Future<String?> _provisionDeno(
+  http.Client? client,
+  void Function(double? fraction)? onProgress,
+) async {
+  try {
+    final base = await getApplicationSupportDirectory();
+    final sep = Platform.pathSeparator;
+    final binDir = Directory('${base.path}${sep}bin');
+    if (!await binDir.exists()) await binDir.create(recursive: true);
+    final denoExe = File('${binDir.path}${sep}deno.exe');
+
+    // Provisioned on a previous run.
+    if (await denoExe.exists() && await denoExe.length() > 1000000) {
+      _denoPath = denoExe.path;
+      logDiag('deno', '캐시된 Deno 사용: ${denoExe.path}');
+      return 'deno';
+    }
+
+    logDiag('deno', 'JS 런타임 없음 → 공식 Deno 다운로드 시도(최초 1회, ~40MB)…');
+    final own = client == null;
+    final c = client ?? http.Client();
+    final tmpZip = File('${binDir.path}${sep}deno_dl.zip');
+    try {
+      final req = http.Request('GET', Uri.parse(_denoDownloadUrl));
+      final resp = await c.send(req).timeout(const Duration(seconds: 300));
+      if (resp.statusCode != 200) {
+        logDiag('deno', '다운로드 실패 status=${resp.statusCode}');
+        return null;
+      }
+      final total = resp.contentLength ?? 0;
+      final sink = tmpZip.openWrite();
+      var received = 0;
+      onProgress?.call(total > 0 ? 0 : null);
+      await resp.stream.forEach((chunk) {
+        sink.add(chunk);
+        received += chunk.length;
+        if (total > 0) onProgress?.call(received / total);
+      });
+      await sink.close();
+      if (received < 1000000) {
+        logDiag('deno', '다운로드 불완전 bytes=$received');
+        return null;
+      }
+      // Unpack deno.exe from the zip into the bin dir.
+      await extractFileToDisk(tmpZip.path, binDir.path);
+      if (!await denoExe.exists()) {
+        logDiag('deno', '압축 해제 후 deno.exe 없음');
+        return null;
+      }
+      _denoPath = denoExe.path;
+      onProgress?.call(1);
+      logDiag('deno', 'Deno 설치 완료: ${denoExe.path}');
+      return 'deno';
+    } finally {
+      if (await tmpZip.exists()) {
+        try {
+          await tmpZip.delete();
+        } catch (_) {}
+      }
+      if (own) c.close();
+    }
+  } catch (e) {
+    logDiag('deno', '다운로드 예외: $e (백신이 차단했을 수 있음)');
+  }
+  return null;
+}
+
 const _baseArgs = ['--no-playlist', '--no-warnings'];
 
 /// The browser yt-dlp impersonates (TLS/JA3 fingerprint + headers) when a site
@@ -170,6 +341,7 @@ Future<Process> ytDlpStreamMpegTs(
   }
   return Process.start(exe, [
     ..._baseArgs,
+    ..._jsRuntimeArgs(),
     ..._impersonateArgs(referer: referer),
     '--hls-use-mpegts',
     '-f', format,
@@ -193,7 +365,7 @@ Future<String?> ytDlpResolveStream(String url) async {
   try {
     final res = await Process.run(
       exe,
-      [..._baseArgs, '-f', _muxedFormat, '-g', url],
+      [..._baseArgs, ..._jsRuntimeArgs(), '-f', _muxedFormat, '-g', url],
     ).timeout(const Duration(seconds: 30));
     if (res.exitCode != 0) return null;
     final out = (res.stdout as String).trim();
@@ -213,7 +385,7 @@ Future<List<DownloadOption>> ytDlpListOptions(String url) async {
   if (exe == null) return const [];
   Map<String, dynamic> info;
   try {
-    final res = await Process.run(exe, [..._baseArgs, '-J', url])
+    final res = await Process.run(exe, [..._baseArgs, ..._jsRuntimeArgs(), '-J', url])
         .timeout(const Duration(seconds: 30));
     if (res.exitCode != 0) return const [];
     info = jsonDecode(res.stdout as String) as Map<String, dynamic>;
@@ -294,6 +466,7 @@ Future<String> ytDlpDownload(
       '시작 impersonate=$impersonate fmt=$fmt → $savePath ($url)');
   final proc = await Process.start(exe, [
     ..._baseArgs,
+    ..._jsRuntimeArgs(),
     // Cloudflare-TLS-protected hosts (e.g. some VOD CDNs) 403 every non-browser
     // client; impersonate a browser so the segments download.
     if (impersonate) ..._impersonateArgs(referer: referer),

@@ -22,6 +22,7 @@ class AppSettings {
     this.keepAwake = true,
     this.showTitleBars = true,
     this.confirmRemove = false,
+    this.consentAt,
   });
 
   /// Starting volume (0..100) applied to newly added videos.
@@ -45,6 +46,10 @@ class AppSettings {
   /// Ask before removing an item.
   bool confirmRemove;
 
+  /// When the user accepted the first-run notice (legal/positioning + DRM not
+  /// supported). Null until they have. Recorded so the notice shows only once.
+  DateTime? consentAt;
+
   AppSettings copy() => AppSettings(
         defaultVolume: defaultVolume,
         defaultMuted: defaultMuted,
@@ -56,6 +61,7 @@ class AppSettings {
         keepAwake: keepAwake,
         showTitleBars: showTitleBars,
         confirmRemove: confirmRemove,
+        consentAt: consentAt,
       );
 
   Map<String, dynamic> toJson() => {
@@ -69,6 +75,7 @@ class AppSettings {
         'keepAwake': keepAwake,
         'showTitleBars': showTitleBars,
         'confirmRemove': confirmRemove,
+        'consentAt': consentAt?.toIso8601String(),
       };
 
   factory AppSettings.fromJson(Map<String, dynamic> j) => AppSettings(
@@ -84,6 +91,9 @@ class AppSettings {
         keepAwake: (j['keepAwake'] as bool?) ?? true,
         showTitleBars: (j['showTitleBars'] as bool?) ?? true,
         confirmRemove: (j['confirmRemove'] as bool?) ?? false,
+        consentAt: (j['consentAt'] as String?) != null
+            ? DateTime.tryParse(j['consentAt'] as String)
+            : null,
       );
 
   String toJsonString() => jsonEncode(toJson());

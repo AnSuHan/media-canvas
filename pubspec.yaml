@@ -42,8 +42,29 @@ dependencies:
   xml: ^6.5.0
   # AES-128 decryption for fetching AES-encrypted HLS segments.
   pointycastle: ^3.9.1
+  # Unzip the Deno JS runtime (self-heal download) that yt-dlp now needs for full
+  # YouTube support. See lib/services/ytdlp.dart (ensureJsRuntimeAvailable).
+  archive: ^3.6.1
   # Read the app version to embed it in downloaded file names.
   package_info_plus: ^9.0.0
+
+  # F1 — In-app web browser + link/stream grabber (long-press / right-click a video
+  # or link on any page to pull its stream). flutter_inappwebview drives Android;
+  # the federated flutter_inappwebview_windows provides the WebView2 backend on
+  # Windows (needs a custom user-data folder — see in_app_browser_page.dart).
+  flutter_inappwebview: ^6.1.5
+  flutter_inappwebview_windows: ^0.6.0
+
+  # F2 — receive a video/page link shared into the app from another app or the
+  # browser (Android ACTION_SEND / ACTION_VIEW). No-op on desktop.
+  receive_sharing_intent: ^1.9.0
+
+  # F3 — Windows background residency: live in the system tray, keep running with
+  # the window closed, and offer a global hotkey. All three are Windows-only (no
+  # Android implementation) and are guarded behind Platform.isWindows.
+  tray_manager: ^0.5.3 # tray icon + context menu
+  window_manager: ^0.5.2 # hide-to-tray on close, restore/focus from tray
+  hotkey_manager: ^0.2.3 # global Ctrl+Alt+V to grab the clipboard URL
 
 dev_dependencies:
   flutter_test:
@@ -59,6 +80,9 @@ flutter:
   # code. Fetched into assets/bin/ before building (see README / build step).
   assets:
     - assets/bin/
+    # Windows system-tray icon (multi-size .ico; F3). Bundled so tray_manager can
+    # load it from data/flutter_assets at runtime.
+    - assets/icon/tray_icon.ico
 
 # App launcher icon — generated into each platform with:
 #   dart run flutter_launcher_icons

@@ -1,24 +1,34 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:media_kit/media_kit.dart';
+import 'package:window_manager/window_manager.dart';
 
 import 'models/app_settings.dart';
 import 'models/media_item.dart';
 import 'services/board_controller.dart';
 import 'services/board_exporter.dart';
+import 'services/desktop/tray_service.dart';
+import 'services/grab/video_grabber.dart';
 import 'services/instagram_resolver.dart';
 import 'services/layout_store.dart';
 import 'services/media_url_resolver.dart';
+import 'services/share/incoming_share.dart';
 import 'theme.dart';
 import 'services/link_store.dart';
 import 'widgets/board_item_widget.dart';
+import 'widgets/in_app_browser_page.dart';
 import 'widgets/settings_page.dart';
 import 'widgets/source_page.dart';
 import 'widgets/splash_page.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized(); // required on Windows & Android
+  // F3: window_manager drives hide-to-tray on close (Windows only).
+  if (Platform.isWindows) await windowManager.ensureInitialized();
   runApp(const MultimediaBoardApp());
 }
 
@@ -47,6 +57,17 @@ class _BoardPageState extends State<BoardPage> {
   final LinkStore linkStore = LinkStore();
   int _idSeed = 0;
 
+  /// F2: links shared into the app from another app (Android only; no-op elsewhere).
+  final IncomingShare _share = IncomingShare();
+  StreamSubscription<String>? _shareSub;
+
+  /// F3: Windows tray residency + clipboard watcher + Ctrl+Alt+V (no-op elsewhere).
+  final TrayService _tray = TrayService();
+
+  /// Last layout seen by build(), so links arriving from outside (share, tray,
+  /// browser grab) are sized like ones added from the toolbar.
+  bool _compact = false;
+
   /// Whether the top toolbar is shown. Tapping the empty canvas toggles it,
   /// so the board can go (almost) full-bleed.
   bool _chromeVisible = true;
@@ -58,11 +79,71 @@ class _BoardPageState extends State<BoardPage> {
     super.initState();
     controller.addListener(_rebuild);
     _loadSettings();
+    _initExternalInputs();
+  }
+
+  /// Wires the outside-the-app entry points into the same add-a-link flow as
+  /// "Add URL": Android share/VIEW intents (F2) and the Windows tray, clipboard
+  /// watcher and global hotkey (F3). Each service is a no-op on other platforms.
+  Future<void> _initExternalInputs() async {
+    await _share.init();
+    _shareSub = _share.urls.listen((url) => _addFromUrl(url, _compact));
+    final initial = await _share.initialUrl();
+    if (initial != null) {
+      // Cold start from a share: wait for the board to be laid out first.
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _addFromUrl(initial, _compact));
+    }
+    await _tray.init(
+      onOpen: () {},
+      onGrabUrl: (url) => _addFromUrl(url, _compact),
+    );
   }
 
   Future<void> _loadSettings() async {
     final loaded = await store.loadSettings();
     controller.applySettings(loaded);
+    // First run (no recorded consent): show the one-time notice once the first
+    // frame is up so there's a stable overlay to present it on.
+    if (loaded.consentAt == null) {
+      WidgetsBinding.instance
+          .addPostFrameCallback((_) => _showFirstRunConsent());
+    }
+  }
+
+  /// One-time notice shown before first use: what the app is for (content you
+  /// have the right to access), that DRM-protected content isn't supported, and
+  /// that lawful use is the user's responsibility. Recorded so it shows once.
+  Future<void> _showFirstRunConsent() async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        backgroundColor: AppColors.panel,
+        title: const Text('시작하기 전에', style: TextStyle(color: AppColors.text)),
+        content: const SingleChildScrollView(
+          child: Text(
+            'Media Canvas는 사용자가 접근 권한을 가진 동영상을 한 화면에서 재생·정리하는 도구입니다.\n\n'
+            '• 저작권과 각 사이트의 이용약관 준수는 사용자 책임이며, 개인적·합법적 용도로만 사용해 주세요.\n'
+            '• DRM(Widevine 등)으로 보호된 콘텐츠는 지원하지 않습니다.\n'
+            '• 스트림 추출에 오픈소스 yt-dlp를 사용합니다.',
+            style:
+                TextStyle(color: AppColors.textDim, height: 1.5, fontSize: 13),
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('동의하고 시작'),
+          ),
+        ],
+      ),
+    );
+    // Record consent and persist so the notice never shows again.
+    final updated = controller.settings.copy()..consentAt = DateTime.now();
+    controller.applySettings(updated);
+    await store.saveSettings(updated);
   }
 
   void _rebuild() => setState(() {});
@@ -75,6 +156,9 @@ class _BoardPageState extends State<BoardPage> {
 
   @override
   void dispose() {
+    _shareSub?.cancel();
+    _share.dispose();
+    _tray.dispose();
     controller.removeListener(_rebuild);
     controller.dispose();
     super.dispose();
@@ -143,7 +227,18 @@ class _BoardPageState extends State<BoardPage> {
       ),
     );
     if (added == true && ctrl.text.trim().isNotEmpty) {
-      final url = ctrl.text.trim();
+      await _addFromUrl(ctrl.text.trim(), compact, fallbackKind: kind);
+    }
+  }
+
+  /// Adds a link to the board, auto-detecting what it is. Shared by "Add URL",
+  /// links shared into the app, the tray/clipboard grab and the in-app browser.
+  /// [fallbackKind] is used only when the link can't be classified.
+  Future<void> _addFromUrl(String url, bool compact,
+      {MediaKind fallbackKind = MediaKind.video}) async {
+    if (!mounted) return;
+    final kind = fallbackKind;
+    {
       // An Instagram post link expands into all of its photos/videos.
       if (isInstagramUrl(url)) {
         await _addInstagramPost(url, compact);
@@ -182,7 +277,9 @@ class _BoardPageState extends State<BoardPage> {
         source: source,
         title: youtube
             ? 'YouTube'
-            : (resolvedKind == MediaKind.video ? 'Video' : 'URL ${resolvedKind.name}'),
+            : (resolvedKind == MediaKind.video
+                ? 'Video'
+                : 'URL ${resolvedKind.name}'),
         width: resolvedKind == MediaKind.video ? w : w * 0.72,
         height: resolvedKind == MediaKind.video ? w * 0.5625 : w * 0.55,
       ));
@@ -194,8 +291,7 @@ class _BoardPageState extends State<BoardPage> {
   Future<void> _addInstagramPost(String url, bool compact) async {
     final messenger = ScaffoldMessenger.of(context);
     messenger.showSnackBar(const SnackBar(
-        content: Text('인스타그램 게시물을 불러오는 중…'),
-        duration: Duration(seconds: 30)));
+        content: Text('인스타그램 게시물을 불러오는 중…'), duration: Duration(seconds: 30)));
     int count;
     try {
       count = await controller.addInstagramPost(
@@ -298,9 +394,8 @@ class _BoardPageState extends State<BoardPage> {
   Future<void> _exportBoardFile() async {
     final path = await store.exportBoardToFile(controller.exportState());
     if (!mounted) return;
-    _toast(path != null
-        ? 'Exported to ${_basename(path)}'
-        : 'Export cancelled');
+    _toast(
+        path != null ? 'Exported to ${_basename(path)}' : 'Export cancelled');
   }
 
   Future<void> _importBoardFile() async {
@@ -355,6 +450,44 @@ class _BoardPageState extends State<BoardPage> {
     );
   }
 
+  // ---- In-app browser (F1) -------------------------------------------------
+
+  /// Opens the in-app browser. Long-press (Android) / right-click (Windows) a
+  /// video or link there to grab its stream straight onto the board.
+  Future<void> _openBrowser() async {
+    final compact = _compact;
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => InAppBrowserPage(
+          initialUrl: 'https://www.google.com/',
+          onGrab: (result) => _addGrabbed(result, compact),
+        ),
+      ),
+    );
+  }
+
+  /// A grabbed stream is already a direct media URL, so it goes on the board as
+  /// a video without re-resolving; a plain page link goes through [_addFromUrl].
+  Future<void> _addGrabbed(GrabResult result, bool compact) async {
+    if (result.streams.isEmpty) return;
+    final s = result.streams.first;
+    if (s.kind == GrabKind.link) {
+      await _addFromUrl(s.url, compact);
+      return;
+    }
+    final w = compact ? 200.0 : 360.0;
+    await controller.addItem(MediaItem(
+      id: _newId(),
+      kind: MediaKind.video,
+      sourceKind: SourceKind.network,
+      source: s.url,
+      title: s.label ?? result.pageTitle ?? 'Video',
+      width: w,
+      height: w * 0.5625,
+    ));
+  }
+
   // ---- Settings ----------------------------------------------------------
 
   Future<void> _openSettings() async {
@@ -372,12 +505,10 @@ class _BoardPageState extends State<BoardPage> {
   }
 
   void _toast(String msg) {
-    ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg)));
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  String _basename(String path) =>
-      path.split(RegExp(r'[\\/]')).last;
+  String _basename(String path) => path.split(RegExp(r'[\\/]')).last;
 
   // ---- Mobile bottom sheet for layer / depth ----------------------------
 
@@ -402,44 +533,47 @@ class _BoardPageState extends State<BoardPage> {
           builder: (context, constraints) {
             // Responsive breakpoint: phones get the compact layout.
             final compact = constraints.maxWidth < 720;
+            _compact = compact;
             return Column(
               children: [
                 if (_chromeVisible)
                   compact
-                    ? _CompactBar(
-                        boardName: controller.boardName,
-                        count: controller.items.length,
-                        onAddLocal: () => _pickLocal(true),
-                        onAddUrl: () => _addUrl(true),
-                        onFetch: _openSourcePage,
-                        onPlayAll: controller.playAll,
-                        onPauseAll: controller.pauseAll,
-                        onMuteAll: controller.muteAll,
-                        onUnmuteAll: controller.unmuteAll,
-                        onSave: _save,
-                        onLoad: _load,
-                        onExportFile: _exportBoardFile,
-                        onImportFile: _importBoardFile,
-                        onExportImage: _exportImage,
-                        onSettings: _openSettings,
-                      )
-                    : _WideBar(
-                        boardName: controller.boardName,
-                        count: controller.items.length,
-                        onAddLocal: () => _pickLocal(false),
-                        onAddUrl: () => _addUrl(false),
-                        onFetch: _openSourcePage,
-                        onPlayAll: controller.playAll,
-                        onPauseAll: controller.pauseAll,
-                        onMuteAll: controller.muteAll,
-                        onUnmuteAll: controller.unmuteAll,
-                        onSave: _save,
-                        onLoad: _load,
-                        onExportFile: _exportBoardFile,
-                        onImportFile: _importBoardFile,
-                        onExportImage: _exportImage,
-                        onSettings: _openSettings,
-                      ),
+                      ? _CompactBar(
+                          boardName: controller.boardName,
+                          count: controller.items.length,
+                          onAddLocal: () => _pickLocal(true),
+                          onAddUrl: () => _addUrl(true),
+                          onFetch: _openSourcePage,
+                          onBrowse: _openBrowser,
+                          onPlayAll: controller.playAll,
+                          onPauseAll: controller.pauseAll,
+                          onMuteAll: controller.muteAll,
+                          onUnmuteAll: controller.unmuteAll,
+                          onSave: _save,
+                          onLoad: _load,
+                          onExportFile: _exportBoardFile,
+                          onImportFile: _importBoardFile,
+                          onExportImage: _exportImage,
+                          onSettings: _openSettings,
+                        )
+                      : _WideBar(
+                          boardName: controller.boardName,
+                          count: controller.items.length,
+                          onAddLocal: () => _pickLocal(false),
+                          onAddUrl: () => _addUrl(false),
+                          onFetch: _openSourcePage,
+                          onBrowse: _openBrowser,
+                          onPlayAll: controller.playAll,
+                          onPauseAll: controller.pauseAll,
+                          onMuteAll: controller.muteAll,
+                          onUnmuteAll: controller.unmuteAll,
+                          onSave: _save,
+                          onLoad: _load,
+                          onExportFile: _exportBoardFile,
+                          onImportFile: _importBoardFile,
+                          onExportImage: _exportImage,
+                          onSettings: _openSettings,
+                        ),
                 Expanded(
                   child: _Canvas(
                     controller: controller,
@@ -569,6 +703,7 @@ class _WideBar extends StatelessWidget {
     required this.onAddLocal,
     required this.onAddUrl,
     required this.onFetch,
+    required this.onBrowse,
     required this.onPlayAll,
     required this.onPauseAll,
     required this.onMuteAll,
@@ -582,7 +717,12 @@ class _WideBar extends StatelessWidget {
   });
   final String boardName;
   final int count;
-  final VoidCallback onAddLocal, onAddUrl, onFetch, onPlayAll, onPauseAll;
+  final VoidCallback onAddLocal,
+      onAddUrl,
+      onFetch,
+      onBrowse,
+      onPlayAll,
+      onPauseAll;
   final VoidCallback onMuteAll, onUnmuteAll, onSave, onLoad;
   final VoidCallback onExportFile, onImportFile, onExportImage, onSettings;
 
@@ -614,6 +754,7 @@ class _WideBar extends StatelessWidget {
                 _TBtn(Icons.video_call_outlined, 'Add files', onAddLocal),
                 _TBtn(Icons.link, 'Add URL', onAddUrl),
                 _TBtn(Icons.travel_explore, '동영상 가져오기', onFetch),
+                _TBtn(Icons.public, '브라우저에서 가져오기', onBrowse),
               ]),
               const SizedBox(width: 8),
               _SegGroup(children: [
@@ -693,6 +834,7 @@ class _CompactBar extends StatelessWidget {
     required this.onAddLocal,
     required this.onAddUrl,
     required this.onFetch,
+    required this.onBrowse,
     required this.onPlayAll,
     required this.onPauseAll,
     required this.onMuteAll,
@@ -706,7 +848,12 @@ class _CompactBar extends StatelessWidget {
   });
   final String boardName;
   final int count;
-  final VoidCallback onAddLocal, onAddUrl, onFetch, onPlayAll, onPauseAll;
+  final VoidCallback onAddLocal,
+      onAddUrl,
+      onFetch,
+      onBrowse,
+      onPlayAll,
+      onPauseAll;
   final VoidCallback onMuteAll, onUnmuteAll, onSave, onLoad;
   final VoidCallback onExportFile, onImportFile, onExportImage, onSettings;
 
@@ -745,17 +892,20 @@ class _CompactBar extends StatelessWidget {
                 onAddUrl();
               case 'fetch':
                 onFetch();
+              case 'browse':
+                onBrowse();
             }
           },
           itemBuilder: (_) => const [
             PopupMenuItem(
                 value: 'files',
                 child: _MenuRow(Icons.video_call_outlined, 'Add files')),
-            PopupMenuItem(
-                value: 'url', child: _MenuRow(Icons.link, 'Add URL')),
+            PopupMenuItem(value: 'url', child: _MenuRow(Icons.link, 'Add URL')),
             PopupMenuItem(
                 value: 'fetch',
                 child: _MenuRow(Icons.travel_explore, '동영상 가져오기')),
+            PopupMenuItem(
+                value: 'browse', child: _MenuRow(Icons.public, '브라우저에서 가져오기')),
           ],
         ),
         PopupMenuButton<String>(
@@ -796,15 +946,15 @@ class _CompactBar extends StatelessWidget {
                 child: _MenuRow(Icons.folder_open_outlined, 'Load')),
             PopupMenuItem(
                 value: 'export',
-                child: _MenuRow(
-                    Icons.description_outlined, 'Export board file')),
+                child:
+                    _MenuRow(Icons.description_outlined, 'Export board file')),
             PopupMenuItem(
                 value: 'image',
                 child: _MenuRow(Icons.image_outlined, 'Export as image')),
             PopupMenuItem(
                 value: 'import',
-                child:
-                    _MenuRow(Icons.file_download_outlined, 'Import board file')),
+                child: _MenuRow(
+                    Icons.file_download_outlined, 'Import board file')),
             PopupMenuDivider(),
             PopupMenuItem(
                 value: 'settings',
@@ -858,7 +1008,8 @@ class _Wordmark extends StatelessWidget {
           color: AppColors.brass,
           borderRadius: BorderRadius.circular(5),
         ),
-        child: const Icon(Icons.layers_rounded, size: 14, color: AppColors.base),
+        child:
+            const Icon(Icons.layers_rounded, size: 14, color: AppColors.base),
       ),
     ]);
   }
@@ -948,8 +1099,7 @@ class _DepthDock extends StatelessWidget {
           value: sel.opacity * 100,
           min: 5,
           max: 100,
-          onChanged: (v) =>
-              controller.updateGeometry(sel.id, opacity: v / 100),
+          onChanged: (v) => controller.updateGeometry(sel.id, opacity: v / 100),
         ),
       ]),
     );
@@ -987,8 +1137,7 @@ class _LabeledSlider extends StatelessWidget {
 // ============================ Mobile selection bar + sheet ==============
 
 class _CompactSelectionBar extends StatelessWidget {
-  const _CompactSelectionBar(
-      {required this.controller, required this.onMore});
+  const _CompactSelectionBar({required this.controller, required this.onMore});
   final BoardController controller;
   final VoidCallback onMore;
   @override
@@ -1042,11 +1191,9 @@ class _LayerSheetState extends State<_LayerSheet> {
         ),
         const SizedBox(height: 16),
         Align(
-            alignment: Alignment.centerLeft,
-            child: MicroLabel('Adjust layer')),
+            alignment: Alignment.centerLeft, child: MicroLabel('Adjust layer')),
         const SizedBox(height: 16),
-        _sheetRow(Icons.rotate_right, 'Rotation', sel.rotation, -180, 180,
-            (v) {
+        _sheetRow(Icons.rotate_right, 'Rotation', sel.rotation, -180, 180, (v) {
           widget.controller.updateGeometry(sel.id, rotation: v);
           setState(() {});
         }),
@@ -1089,8 +1236,11 @@ class _LayerSheetState extends State<_LayerSheet> {
       child: Row(children: [
         Icon(icon, size: 18, color: AppColors.textDim),
         const SizedBox(width: 10),
-        SizedBox(width: 64, child: Text(label,
-            style: const TextStyle(color: AppColors.textDim, fontSize: 12))),
+        SizedBox(
+            width: 64,
+            child: Text(label,
+                style:
+                    const TextStyle(color: AppColors.textDim, fontSize: 12))),
         Expanded(
           child: Slider(
             value: value.clamp(min, max),
@@ -1135,7 +1285,8 @@ class _EmptyState extends StatelessWidget {
           const Text(
             'Add videos, images, or GIFs. Drag to place,\nresize from the corner, layer with depth.',
             textAlign: TextAlign.center,
-            style: TextStyle(color: AppColors.textDim, fontSize: 13, height: 1.5),
+            style:
+                TextStyle(color: AppColors.textDim, fontSize: 13, height: 1.5),
           ),
         ]),
       ),

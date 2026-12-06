@@ -2,6 +2,8 @@
 
 여러 동영상 · 이미지 · GIF 를 한 화면에서 동시에 재생하고, 자유 배치 + 레이어(depth) + 개별 음량/재생 제어 + 설정 + 파일 추출을 지원하는 Flutter 앱입니다. **Windows / Android** 양쪽에서 동작합니다.
 
+> **무엇을 위한 앱인가**: Media Canvas 는 *사용자가 접근 권한을 가진* 동영상을 한 화면에서 재생·정리하는 개인용 도구입니다. 저작권과 각 사이트 이용약관 준수는 사용자 책임이며, 개인적·합법적 용도로만 사용해 주세요. **DRM(Widevine/PlayReady/FairPlay)으로 보호된 콘텐츠는 지원하지 않습니다.** 스트림 추출에는 오픈소스 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 를 사용합니다.
+
 ## 핵심 기능
 
 - **동시 재생**: 비디오마다 독립된 `media_kit` (`libmpv`) 플레이어. 여러 FHD 동시 재생을 GPU 가속으로 처리.
@@ -11,9 +13,9 @@
 - **Stack 레이어(depth)**: 맨 앞으로 / 앞으로 / 뒤로 / 맨 뒤로 — 비디오·이미지·GIF 를 겹쳐 배치.
 - **이미지 · GIF**: 로컬 파일과 URL 모두 지원 (GIF 자동 재생).
 - **어떤 URL 이든 동작 (자동 종류 판별)**: URL 을 넣으면 그 링크가 실제로 **영상/이미지/GIF** 중 무엇인지 자동으로 판별해 알맞은 화면으로 띄웁니다 — 확장자, 서버의 `Content-Type`, 페이지 스크래핑으로 결정. 이미지/일반 페이지를 영상 엔진에 잘못 넘겨 "unsupported format" 이 뜨던 문제 제거. 영상이 없는 페이지는 미리보기 이미지(og:image)로 폴백, 실패해도 거친 엔진 오류 대신 친근한 한국어 안내를 표시.
-- **모든 동영상 링크 지원 (yt-dlp 내장)**: 유튜브·직접 링크(mp4/webm…)·HLS/DASH 스트림은 물론, **인터넷에 배포된 사실상 모든 동영상 링크**를 재생·다운로드합니다.
+- **폭넓은 동영상 링크 지원 (yt-dlp 내장)**: 유튜브·직접 링크(mp4/webm…)·HLS/DASH 스트림은 물론, **yt-dlp 가 지원하는 폭넓은 사이트의 동영상 링크**(접근 권한이 있는 공개/준공개 콘텐츠)를 재생·다운로드합니다. **DRM 으로 보호된 스트림은 제외합니다.**
   - *빌트인 추출*: 페이지 HTML 에서 스트림 직접 추출 (`<video>`/`<source>`, OG/Twitter 메타, JSON-LD, 인라인 m3u8/mp4, iframe 플레이어 1단계). 자바스크립트가 필요 없는 일반 사이트는 이 빠른 경로로 처리.
-  - *yt-dlp 폴백*: 빌트인이 닿지 못하는 자바스크립트 기반 사이트(X/트위터, TikTok, 페이스북, Vimeo, 트위치 VOD 등 **약 1800개 사이트**)는 번들된 **yt-dlp** 로 직접 스트림을 추출해 재생·다운로드. 사이트별 코드를 따로 두지 않고 yt-dlp 가 지원하는 범위를 그대로 사용하므로, yt-dlp 만 갱신하면 지원 사이트가 자동으로 넓어집니다. *(Windows 전용 — Android 는 빌트인 추출까지 동작)*
+  - *yt-dlp 폴백*: 빌트인이 닿지 못하는 자바스크립트 기반 사이트(X/트위터, TikTok, 페이스북, Vimeo, 트위치 VOD 등 **약 1800개 사이트**)는 번들된 **yt-dlp** 로 직접 스트림을 추출해 재생·다운로드. 사이트별 코드를 따로 두지 않고 yt-dlp 가 지원하는 범위를 그대로 사용하므로, yt-dlp 만 갱신하면 지원 사이트가 자동으로 넓어집니다. 유튜브의 완전한 화질·기능 지원에는 외부 JS 런타임(Deno)이 필요하며(yt-dlp 2025.11 이후), 설정 › **동영상 엔진** 에서 한 번 준비하면 자동 적용됩니다. *(Windows 전용 — Android 는 빌트인 추출까지 동작)*
 - **동영상 가져오기 페이지 + URL 라이브러리**: 상단 🔭 **"동영상 가져오기"** 화면에서 동영상 페이지 주소를 붙여넣으면 제목·썸네일과 함께 스트림을 추출해 **앱에서 재생 / 다운로드 / 라이브러리에 저장**합니다. 저장한 링크는 목록에서 다시 불러오거나 삭제할 수 있습니다. **Cloudflare 가 TLS 지문으로 막는 VOD 사이트**(libmpv·Dart `http`·일반 curl 은 헤더를 맞춰도 403)도, 번들된 **yt-dlp 의 브라우저 위장(`--impersonate`)** 을 로컬 프록시로 libmpv 에 연결해 **재생**하고, 같은 위장으로 **다운로드**합니다. VPN 으로만 열리는 사이트는 앱이 사용자 네트워크(VPN)를 그대로 타므로 동작합니다. yt-dlp 가 없으면 시작 스플래시에서 자동으로 받아 준비합니다. **⚠️ 보호 사이트의 안정적 재생·다운로드는 Windows(exe) 전용입니다 — Android 는 WebView 로 시도하지만 사이트에 따라 재생되지 않을 수 있습니다.** → 자세한 원리·플랫폼별 동작·테스트: **[docs/VOD_FETCH.md](docs/VOD_FETCH.md)**
 - **앱 내 버전 확인**: 설정 화면 맨 아래 **정보** 섹션에서 현재 앱 버전을 표시합니다.
 - **Instagram 게시물 전체 펼치기**: 인스타그램 게시물/릴스 링크를 넣으면 그 게시물의 **모든 사진·영상(캐러셀 포함)** 을 한 번에 보드에 올립니다. (공개 게시물 대상, 비공개/로그인 필요 게시물은 불러올 수 없을 수 있음)
@@ -76,7 +78,7 @@ pwsh tool/package_windows.ps1        # → release_assets/MediaCanvas-v<버전>.
 `wakelock_plus` 빌드 시 NDK 버전 관련 경고가 뜨면, `android/app/build.gradle` 의 `android { }` 안에 메시지가 알려주는 버전으로 `ndkVersion flutter.ndkVersion` 을 추가하세요.
 
 ### Windows
-별도 설정 불필요. 첫 빌드는 Visual Studio "Desktop development with C++" 워크로드 필요.
+첫 빌드는 Visual Studio "Desktop development with C++" 워크로드 필요. 인앱 브라우저(`flutter_inappwebview_windows`)가 빌드 중 WebView2 SDK 를 NuGet 으로 받으므로 **`nuget.exe` 가 PATH 에 있어야** 합니다([공식 배포](https://dist.nuget.org/win-x86-commandline/latest/nuget.exe)를 받아 PATH 폴더에 두기). 없으면 `NUGET-NOTFOUND`(코드 9009)로 실패하며, 둔 뒤에는 `build/windows` 를 지우고 다시 빌드합니다.
 
 ## 남은 참고사항
 
